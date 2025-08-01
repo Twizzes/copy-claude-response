@@ -66,27 +66,25 @@ copy_to_clipboard() {
 # Read hook input
 INPUT=$(cat)
 
-# Try to extract prompt without jq first for pattern matching
-# This is a simple extraction that works for the basic case
-PROMPT=""
-if [[ "$INPUT" =~ \"prompt\":[[:space:]]*\"([^\"]+)\" ]]; then
-    PROMPT="${BASH_REMATCH[1]}"
-fi
-
-# Check if this is a copy-response command (with optional number, list, find, or debug)
-if [[ ! "$PROMPT" =~ ^/copy-response([[:space:]]+(list([[:space:]]+[0-9]+)?|find[[:space:]]+\"[^\"]+\"|debug([[:space:]]+[0-9]+)?|[0-9]+))?$ ]]; then
-    exit 0  # Let other prompts proceed normally
-fi
-
-# Check if jq is installed (only needed when command matches)
+# Check if jq is installed first
 if ! command -v jq >/dev/null 2>&1; then
-    echo "Error: jq is not installed. Please install jq to use this script." >&2
-    exit 2
+    # Simple check if this might be a copy-response command
+    if [[ "$INPUT" == *"/copy-response"* ]]; then
+        echo "Error: jq is not installed. Please install jq to use this script." >&2
+        exit 2
+    else
+        exit 0  # Let other prompts proceed normally
+    fi
 fi
 
-# Now we can safely use jq to parse the full input
+# Use jq to parse the input properly
 TRANSCRIPT_PATH=$(echo "$INPUT" | jq -r '.transcript_path')
 PROMPT=$(echo "$INPUT" | jq -r '.prompt')
+
+# Check if this is a copy-response command (with optional number, list, find, or debug)
+if [[ ! "$PROMPT" =~ ^/copy-response([[:space:]]+(list([[:space:]]+[0-9]+)?|find[[:space:]]+\"[^\"]+\"|debug([[:space:]]+[0-9]+)?|[0-9]+))?[[:space:]]*$ ]]; then
+    exit 0  # Let other prompts proceed normally
+fi
 
 # Parse the command
 LIST_MODE=false
@@ -191,7 +189,7 @@ fi
 
 # Handle find mode
 if [ "$FIND_MODE" = true ]; then
-    echo "Searching for \"$SEARCH_TERM\":" >&2
+    find_output="Searching for \"$SEARCH_TERM\":\n"
     found_count=0
     for i in $(seq $((${#RESPONSES[@]}-1)) -1 0); do
         # Case-insensitive search in response content
@@ -204,20 +202,24 @@ if [ "$FIND_MODE" = true ]; then
             time_display=$(format_time_ago "$timestamp")
             # Pad response number to align
             num_display=$(printf "%3d" $((i+1)))
-            echo "  $num_display $time_display: $PREVIEW" >&2
+            find_output+="  $num_display $time_display: $PREVIEW\n"
         fi
     done
     if [[ $found_count -eq 0 ]]; then
-        echo "No responses found matching \"$SEARCH_TERM\"" >&2
+        find_output+="No responses found matching \"$SEARCH_TERM\""
     else
-        echo "Found $found_count matching responses" >&2
+        find_output+="Found $found_count matching responses"
     fi
-    exit 2  # Use exit 2 to block and show stderr
+    
+    # Use JSON output to block with reason - escape quotes and format properly
+    formatted_output=$(printf "$find_output" | sed 's/"/\\"/g' | sed ':a;N;$!ba;s/\n/\\n/g')
+    echo "{\"decision\": \"block\", \"reason\": \"$formatted_output\"}"
+    exit 0
 fi
 
 # Handle list mode
 if [ "$LIST_MODE" = true ]; then
-    echo "Available responses (1-${#RESPONSES[@]}):" >&2
+    list_output="Available responses (1-${#RESPONSES[@]}):\n"
     # Display in reverse order (highest numbers first)
     for i in $(seq $((${#RESPONSES[@]}-1)) -1 0); do
         PREVIEW=$(generate_preview "${RESPONSES[$i]}")
@@ -227,19 +229,27 @@ if [ "$LIST_MODE" = true ]; then
         time_display=$(format_time_ago "$timestamp")
         # Pad response number to align
         num_display=$(printf "%3d" $((i+1)))
-        echo "  $num_display $time_display: $PREVIEW" >&2
+        list_output+="  $num_display $time_display: $PREVIEW\n"
     done
-    exit 2  # Use exit 2 to block and show stderr
+    
+    # Use JSON output to block with reason - escape quotes and format properly
+    formatted_output=$(printf "$list_output" | sed 's/"/\\"/g' | sed ':a;N;$!ba;s/\n/\\n/g')
+    echo "{\"decision\": \"block\", \"reason\": \"$formatted_output\"}"
+    exit 0
 fi
 
 # If response number is out of range, show available options
 if [ "$RESPONSE_NUM" -gt "${#RESPONSES[@]}" ] || [ "$RESPONSE_NUM" -lt 1 ]; then
-    echo "Invalid response number $RESPONSE_NUM. Available responses (1-${#RESPONSES[@]}):" >&2
+    error_output="Invalid response number $RESPONSE_NUM. Available responses (1-${#RESPONSES[@]}):\n"
     for i in "${!RESPONSES[@]}"; do
         PREVIEW=$(generate_preview "${RESPONSES[$i]}")
-        echo "  $((i+1)): $PREVIEW" >&2
+        error_output+="  $((i+1)): $PREVIEW\n"
     done
-    exit 2  # Use exit 2 to block and show stderr
+    
+    # Use JSON output to block with reason - escape quotes and format properly
+    formatted_output=$(printf "$error_output" | sed 's/"/\\"/g' | sed ':a;N;$!ba;s/\n/\\n/g')
+    echo "{\"decision\": \"block\", \"reason\": \"$formatted_output\"}"
+    exit 0
 fi
 
 # Get the selected response (adjust for 0-based indexing)
@@ -247,17 +257,15 @@ SELECTED_RESPONSE="${RESPONSES[$((RESPONSE_NUM-1))]}"
 
 # Handle debug mode
 if [ "$DEBUG_MODE" = true ]; then
-    echo "=== DEBUG MODE ===" >&2
-    echo "Selected response content:" >&2
-    printf '%s\n' "$SELECTED_RESPONSE" >&2
-    echo "" >&2
-    echo "Byte count: $(printf '%s' "$SELECTED_RESPONSE" | wc -c)" >&2
-    echo "Character count: $(printf '%s' "$SELECTED_RESPONSE" | wc -m)" >&2
-    echo "Hexdump first 100 bytes:" >&2
-    printf '%s' "$SELECTED_RESPONSE" | head -c 100 | hexdump -C >&2
-    echo "" >&2
-    echo "Copying to clipboard..." >&2
-    # Continue to clipboard copy then exit with code 2 to show stderr
+    debug_output="=== DEBUG MODE ===\n"
+    debug_output+="Selected response content:\n"
+    debug_output+="$(printf '%s' "$SELECTED_RESPONSE")\n\n"
+    debug_output+="Byte count: $(printf '%s' "$SELECTED_RESPONSE" | wc -c)\n"
+    debug_output+="Character count: $(printf '%s' "$SELECTED_RESPONSE" | wc -m)\n"
+    debug_output+="Hexdump first 100 bytes:\n"
+    debug_output+="$(printf '%s' "$SELECTED_RESPONSE" | head -c 100 | hexdump -C)\n\n"
+    debug_output+="Copying to clipboard..."
+    # Continue to clipboard copy then use JSON output to block and show debug info
 fi
 
 # Copy to clipboard
@@ -265,10 +273,13 @@ copy_to_clipboard "$SELECTED_RESPONSE"
 
 # Block the prompt from being processed and show success message
 if [ "$DEBUG_MODE" = true ]; then
-    # Exit with code 2 to ensure stderr debug output is shown to user
-    exit 2
-elif [ "$RESPONSE_NUM" -eq 1 ]; then
-    echo '{"decision": "block", "reason": "Latest Claude response copied to clipboard!"}'
+    # Use JSON output to block with debug info - escape quotes and format properly
+    formatted_output=$(printf "$debug_output" | sed 's/"/\\"/g' | sed ':a;N;$!ba;s/\n/\\n/g')
+    echo "{\"decision\": \"block\", \"reason\": \"$formatted_output\"}"
 else
-    echo '{"decision": "block", "reason": "Claude response #'"$RESPONSE_NUM"' copied to clipboard!"}'
+    if [ "$RESPONSE_NUM" -eq 1 ]; then
+        echo '{"decision": "block", "reason": "Latest Claude response copied to clipboard!"}'
+    else
+        echo '{"decision": "block", "reason": "Claude response #'"$RESPONSE_NUM"' copied to clipboard!"}'
+    fi
 fi
